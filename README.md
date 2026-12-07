@@ -1,18 +1,74 @@
 # sm.sh — smart market orders for Kraken
 
-Place a "smart market" order by walking a short-lived GTD limit order across
-the spread until it fills:
+A small, dependency-light shell script that places a market-quality order on
+[Kraken](https://kraken.com) without paying the market-order spread premium.
+It does this by walking a short-lived GTD limit order across the spread until
+it fills:
 
 1. Quote a limit at the order-book midpoint (50% of the way bid → ask).
 2. Poll `ClosedOrders`; if the order expired or only partially filled, re-quote
    one step more aggressively and repeat with the remaining amount, until the
    remaining value drops below the dust floor.
 
-## Usage
+> ⚠️ **Warning — this script trades real funds.** It places live orders on
+> your Kraken account and, with `AMOUNT=all`, will happily spend or offer your
+> *entire* balance of the traded side. There is no warranty of any kind
+> (see [LICENSE](LICENSE)). Start with `sm.sh 1 -v` (dry run), then small
+> explicit amounts, and read [How it works](#how-it-works) before going
+> anywhere near `all`.
+
+## Features
+
+- **Spread-aware market entry** — fills near the mid rather than sweeping the
+  book like a naive market order.
+- **Exact `all` sizing** — trades the entire quote or base balance with no
+  hand-picked safety buffer, using the account's *real* fee tier.
+- **Venue rules respected at runtime** — pair precision, `ordermin`/`costmin`
+  and base/quote currencies are read from the API, so orders are never
+  rejected for excess precision.
+- **Fail-safe defaults** — unknown fee tiers fall back to a conservative
+  assumption; rejected orders stop the walk and leave the remaining balance
+  untouched rather than retrying blindly.
+- **Dry-run mode** (`-v`) resolves and validates everything without
+  submitting an order.
+- **Fully offline test suite** — every scenario runs against a stub Kraken
+  CLI; no network, no real account.
+
+## Requirements
+
+- bash 4+
+- The `kraken` CLI (≥ 0.4) from the
+  [clikraken](https://github.com/zertrin/clikraken) project — `pip install
+  clikraken` — with your API key configured
+- [`jq`](https://jqlang.github.io/jq/)
+- [`bc`](https://www.gnu.org/software/bc/)
+- `curl`
+
+`PAIR` defaults to `$CLIKRAKEN_DEFAULT_PAIR` or `XETHZEUR`.
+
+## Installation
 
 ```bash
-sm.sh AMOUNT|all [-p PAIR] [-c CURRENCY] [-s] [-v]
+git clone https://github.com/SynthLuvr/smart-market.git
+cd smart-market
+./sm.sh 1 -v          # dry run against the default pair
+```
 
+Nothing else to install — `sm.sh` is a single self-contained script. Copy or
+symlink it somewhere on your `PATH` if you like:
+
+```bash
+ln -s "$PWD/sm.sh" ~/.local/bin/sm
+sm 50
+```
+
+## Usage
+
+```
+sm.sh AMOUNT|all [-p PAIR] [-c CURRENCY] [-s] [-v]
+```
+
+```bash
 sm.sh 50                    # buy 50 EUR worth of ETH (default pair XETHZEUR)
 sm.sh all                   # buy with the entire EUR balance
 sm.sh all -s                # sell the entire ETH balance
@@ -21,10 +77,27 @@ sm.sh 25 -c USD             # buy 25 USD worth (converted to EUR at the ECB rate
 sm.sh all -v                # dry run: resolve + validate, submit nothing
 ```
 
-Requires: `kraken` CLI (>= 0.4), `jq`, `bc`, `curl`, bash 4+. `PAIR` defaults
-to `$CLIKRAKEN_DEFAULT_PAIR` or `XETHZEUR`.
+| Option | Meaning |
+|---|---|
+| `AMOUNT` | Amount to trade, in `-c CURRENCY` (default EUR), or the literal `all` |
+| `-p, --pair PAIR` | Currency pair (default: `$CLIKRAKEN_DEFAULT_PAIR` or `XETHZEUR`) |
+| `-c, --currency CURRENCY` | Currency of `AMOUNT` (default EUR; not valid with `all`) |
+| `-s, --sell` | Sell instead of buy |
+| `-v, --validate` | Validate inputs only; submit nothing |
+| `-h, --help` | Show help |
 
-## Trading your entire balance (`all`)
+## How it works
+
+### The walk
+
+Each cycle quotes a GTD limit (`--expire-time +30`), polls `ClosedOrders`,
+and then — for any unfilled remainder — steps one `MID_POSITION_INCREMENT`
+(10 points, 0 = bid, 100 = ask) closer to the aggressive side and repeats.
+The walk ends when the remaining value drops to/below `MINIMUM_PURCHASE`
+(2 EUR), or the remaining volume/cost falls below the pair's `ordermin` /
+`costmin`. Buys step toward the ask, sells toward the bid.
+
+### Trading your entire balance (`all`)
 
 `AMOUNT=all` trades the entire balance of the side being traded — the quote
 currency (e.g. EUR) for buys, the base currency (e.g. ETH) for sells. The
@@ -40,18 +113,17 @@ order size is computed exactly, without a hand-picked safety buffer:
   precision. Sell fees are charged in the quote currency, so nothing needs to
   be reserved.
 - The size is **re-derived from the live balance before every placement**, so
-  fees, partial fills and price drift are absorbed automatically. The walk
-  ends when the remaining balance can no longer meet the pair's `ordermin` /
-  `costmin`, or drops below `MINIMUM_PURCHASE` (2 EUR by default).
+  fees, partial fills and price drift are absorbed automatically.
 - Note: Kraken's `AddOrder --validate` does **not** check funds (an order
   costing far more than the balance "validates" cleanly — only parameter
   errors are caught), which is why the exact size is computed rather than
   probed.
-
-`-c`/`--currency` does not apply with `all` (the currency is determined by the
-pair's quote or base side); passing a mismatching `-c` is a hard error.
+- `-c`/`--currency` does not apply with `all` (the currency is determined by
+  the pair's quote or base side); passing a mismatching `-c` is a hard error.
 
 ## Tuning
+
+All constants live at the top of `sm.sh`:
 
 | Constant | Default | Meaning |
 |---|---|---|
@@ -90,11 +162,32 @@ dir (balances, fill plan), `run` the script with arguments, assert on
 `placed`/`rejects`/`bal`/output. Per-scenario state lands in `tests/runs/`
 (gitignored) for debugging.
 
+CI runs the same suite plus `shellcheck` on every push (see
+`.github/workflows/ci.yml`).
+
+## Project layout
+
+```
+sm.sh               the script
+test                entry point: runs the suite
+tests/run-tests.sh  the scenario suite
+tests/bin/kraken    stub Kraken CLI used by the suite
+```
+
 ## Provenance
 
-Extracted from the clikraken repository, where it lived as a companion
-script, into this standalone project.
+`sm.sh` originates from a companion script that lived in the
+[clikraken](https://github.com/zertrin/clikraken) repository and has since
+been extracted into this standalone project and developed independently.
+
+## Contributing
+
+Issues and pull requests are welcome. Please make sure `./test` and
+`shellcheck -S warning sm.sh tests/run-tests.sh tests/bin/kraken test` pass
+before submitting.
 
 ## License
 
-Apache License 2.0 — see [LICENSE](LICENSE).
+Licensed under the [Apache License, Version 2.0](LICENSE). This project
+includes code derived from clikraken (Apache License 2.0, © 2016 Marc
+Gallet); see [NOTICE](NOTICE) for attribution details.
