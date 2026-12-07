@@ -9,32 +9,29 @@
 #      MID_POSITION_INCREMENT step more aggressively and repeat with the
 #      remaining amount, until <= MINIMUM_PURCHASE is left.
 #
-# Precision: Kraken rejects prices/volumes that exceed a pair's allowed decimal
-# places (EOrder:Invalid price). Each pair's real pair_decimals/lot_decimals are
-# read from the API and rounded to, falling back to 6/12 if the lookup fails.
+# Kraken rejects prices/volumes that exceed a pair's allowed decimal places, so
+# each pair's real pair_decimals/lot_decimals are read from the API, falling
+# back to 6/12 if the lookup fails.
 #
-# AMOUNT is given in --currency (default EUR); non-EUR amounts are converted to
-# EUR at the ECB reference rate (frankfurter.app). As a special case, AMOUNT
-# may be "all": trade the entire balance of the side being traded — the quote
-# currency (e.g. EUR) for buys, the base currency (e.g. ETH) for sells.
+# AMOUNT is given in --currency (default EUR); non-EUR amounts are converted at
+# the ECB reference rate (frankfurter.app). AMOUNT may also be "all": trade the
+# entire balance of the side being traded — the quote currency (e.g. EUR) for
+# buys, the base currency (e.g. ETH) for sells.
 #
-# How "all" sizes the order exactly (no hand-picked buffer):
-#   - Kraken refuses a buy whose cost + fee exceeds the quote balance, and fees
-#     are charged in the quote currency (oflags fciq). So the largest buyable
-#     cost is balance / (1 + taker_fee), with taker_fee taken from the
-#     account's real tier via the TradeVolume API — cost + fee then exhausts
-#     the balance almost exactly, no matter what tier the account is on.
-#   - Sells offer the full base balance floored to the pair's volume
-#     precision: sell fees are charged in the quote currency, so no volume
-#     needs to be reserved.
+# "all" sizing, without a hand-picked buffer:
+#   - Buys: Kraken refuses a buy whose cost + fee exceeds the quote balance,
+#     and fees are charged in the quote currency (oflags fciq). The largest
+#     buyable cost is therefore balance / (1 + taker_fee), with taker_fee read
+#     from the account's real tier via the TradeVolume API.
+#   - Sells: offer the full base balance floored to the pair's volume
+#     precision; sell fees are charged in the quote currency, so no volume
+#     needs reserving.
 #   - The size is re-derived from the live balance before every placement, so
 #     fees, partial fills and price drift are absorbed automatically. The walk
-#     ends when the remaining balance can no longer meet the pair's ordermin /
-#     costmin, or drops below MINIMUM_PURCHASE (dust floor).
-#   - AddOrder --validate does NOT check funds (verified empirically: an order
-#     costing far more than the balance "validates" cleanly — only parameter
-#     errors like volume minimums are caught), so the exact size has to be
-#     computed, not probed.
+#     ends when the remaining balance can no longer meet ordermin/costmin, or
+#     drops below MINIMUM_PURCHASE.
+#   - AddOrder --validate does NOT check funds (verified empirically), so the
+#     exact size must be computed, not probed.
 #
 # Usage: sm.sh AMOUNT|all [-p PAIR] [-c CURRENCY] [-s] [-v]
 # Requires: kraken, jq, bc, curl.
@@ -43,56 +40,53 @@
 
 set -euo pipefail
 
-# Tuning parameters for the spread-walking strategy.
 MID_POSITION_INCREMENT=10
 MINIMUM_PURCHASE=2
 ORDER_EXPIRATION_SECONDS=30
 SECONDS_BETWEEN_STATUS_CHECKS=5
 STARTING_MID_POSITION=50
 
-# Conservative taker-fee assumption (decimal, 0.004 = 0.4%), used only when
-# the account's real tier rate cannot be read from the TradeVolume API. Buy-
-# "all" reserves cost + fee against the balance, so overestimating merely
-# leaves a little extra unspent, while underestimating risks an
-# EOrder:Insufficient funds rejection.
+# Conservative taker-fee assumption (decimal, 0.004 = 0.4%), used only when the
+# account's real tier rate cannot be read. Buy-"all" reserves cost + fee
+# against the balance, so overestimating merely leaves a little extra unspent,
+# while underestimating risks an EOrder:Insufficient funds rejection.
 TAKER_FEE_FALLBACK=0.004
 
-# Fallback precision used when the API lookup fails.
+# Fallbacks for when the pair lookup fails.
 PRICE_DECIMALS=6
 VOLUME_DECIMALS=12
 
 FX_URL="https://api.frankfurter.app/latest"
 
-# Per-pair precision, resolved by resolve_pair_precision().
+# Per-pair values resolved by load_pair_details(). Empty minimums mean unknown,
+# and the checks that depend on them are skipped.
 PRICE_DP="$PRICE_DECIMALS"
 VOL_DP="$VOLUME_DECIMALS"
-# Per-pair minimums and currencies, resolved the same way. Empty means
-# unknown, and any check that depends on them is skipped.
 ORDERMIN=""
 COSTMIN=""
 PAIR_BASE=""
 PAIR_QUOTE=""
-# Account's taker fee for the pair (decimal), set by get_taker_fee().
 TAKER_FEE="$TAKER_FEE_FALLBACK"
 
-# INFO goes to stdout; warnings and fatal errors go to stderr.
 log_info() { printf '%-8s - %s\n' "INFO"    "$*"; }
 log_warn() { printf '%-8s - %s\n' "WARNING" "$*" >&2; }
 die()      { printf '%-8s - %s\n' "CRITICAL" "$*" >&2; exit 2; }
 
-# Decimal comparison via bc: bash (( )) cannot handle fractional values.
-dec_gt() { bc <<< "$1 > $2"  | grep -q 1; }
-dec_le() { bc <<< "$1 <= $2" | grep -q 1; }
-dec_lt() { bc <<< "$1 < $2"  | grep -q 1; }
+# Bash arithmetic cannot compare fractional values.
+dec_gt() { (( $(bc <<< "$1 > $2") )); }
+dec_le() { (( $(bc <<< "$1 <= $2") )); }
+dec_lt() { (( $(bc <<< "$1 < $2") )); }
 
-# Format a value for human-readable log lines (2 decimal places).
-show_eur() { bc -l <<< "scale = 2; ($1) / 1" | sed 's/^\./0./; s/^-\./-0./'; }
+# bc drops the leading zero on fractions (".5"); restore it.
+leading_zero() { sed 's/^\./0./; s/^-\./-0./'; }
 
-# Make a numeric string safe for bc, which has no exponent notation: jq may
-# print tiny balances as 1.5e-07, so normalize through awk when needed.
+format_eur() { bc -l <<< "scale = 2; ($1) / 1" | leading_zero; }
+
+# jq may print tiny balances in exponent notation (1.5e-07), which bc cannot
+# parse, so normalize through awk.
 to_bc() {
   local val="$1"
-  if printf '%s' "$val" | grep -qi 'e'; then
+  if [[ "$val" == *[eE]* ]]; then
     printf '%s' "$val" | awk '{ printf "%.12f", $1 }' | sed 's/0*$//; s/\.$//'
   else
     printf '%s' "$val"
@@ -100,7 +94,7 @@ to_bc() {
 }
 
 # Round VALUE to DECIMALS places (arbitrary precision via bc).
-round_n() {
+round_to() {
   local val="$1" dp="$2" out
   out=$(bc -l <<EOF
 define r(v, d) {
@@ -121,13 +115,12 @@ define r(v, d) {
 r($val, $dp)
 EOF
 )
-  # bc drops the leading zero on fractions (".5"); restore it.
-  printf '%s' "$out" | sed 's/^\./0./; s/^-\./-0./'
+  printf '%s' "$out" | leading_zero
 }
 
-# Floor VALUE to DECIMALS places (truncate toward zero). Balances must never
-# be rounded up past what the account actually holds.
-floor_n() {
+# Truncate VALUE to DECIMALS places. Balances must never be rounded up past
+# what the account actually holds.
+floor_to() {
   local val="$1" dp="$2" out
   out=$(bc -l <<EOF
 scale = 12
@@ -139,14 +132,13 @@ scale = $dp
 i / m
 EOF
 )
-  printf '%s' "$out" | sed 's/^\./0./; s/^-\./-0./'
+  printf '%s' "$out" | leading_zero
 }
 
-# Read a pair's price (pair_decimals) and volume (lot_decimals) precision from
-# the API so orders aren't rejected for excess precision. Also captures the
-# base/quote currencies (from the normalized "BASE/QUOTE" key) and the pair's
-# ordermin/costmin minimums for the balance-driven "all" sizing.
-resolve_pair_precision() {
+# Read a pair's price/volume precision, minimum order size and cost, and
+# base/quote currencies, so orders aren't rejected for excess precision and
+# "all" sizing can respect the venue minimums.
+load_pair_details() {
   local pair="$1" info key
   if info=$(kraken pairs --pair "$pair" -o json 2>/dev/null); then
     PRICE_DP=$(printf '%s' "$info" | jq -r 'to_entries[0].value.pair_decimals // empty')
@@ -162,7 +154,7 @@ resolve_pair_precision() {
   PRICE_DP=${PRICE_DP:-$PRICE_DECIMALS}
   VOL_DP=${VOL_DP:-$VOLUME_DECIMALS}
   if [[ -z "$PAIR_BASE" || -z "$PAIR_QUOTE" ]]; then
-    # API lookup failed: guess from the pair name (legacy XETHZEUR style).
+    # API lookup failed: guess from a legacy pair name such as XETHZEUR.
     local p="${pair^^}"
     p="${p#X}"; p="${p#Z}"
     PAIR_BASE="${p:0:$(( ${#p} / 2 ))}"
@@ -174,49 +166,47 @@ resolve_pair_precision() {
   log_info "Pair ${pair}: price precision ${PRICE_DP}, volume precision ${VOL_DP}"
 }
 
-# Return AMOUNT expressed in EUR: EUR passes through; other currencies are
-# converted at the live ECB reference rate.
+# Return AMOUNT expressed in EUR; other currencies are converted at the live
+# ECB reference rate.
 convert_to_eur() {
-  local amount="$1" currency="${2^^}"
+  local amount="$1" currency="${2^^}" rate
   if [[ "$currency" == "EUR" ]]; then
     printf '%s' "$amount"
     return
   fi
-  local rate
-  if ! rate=$(curl -fsL "${FX_URL}?from=${currency}&to=EUR" \
-        | jq -r '.rates.EUR // empty' 2>/dev/null) || [[ -z "$rate" ]]; then
-    die "Could not fetch FX rate for ${currency}->EUR"
-  fi
-  round_n "$amount * $rate" 2
+  rate=$(curl -fsL "${FX_URL}?from=${currency}&to=EUR" \
+    | jq -r '.rates.EUR // empty' 2>/dev/null) || rate=""
+  [[ -n "$rate" ]] || die "Could not fetch FX rate for ${currency}->EUR"
+  round_to "$amount * $rate" 2
 }
 
-# Print the current balance of a currency in bc-safe form (0 if the asset has
-# never been held). Tolerant of envelope shapes and legacy Kraken asset keys
-# (ZEUR, XETH, XXBT, ...) as well as the CLI's normalized ones (EUR, ETH).
+# Print the current balance of a currency in bc-safe form (0 if never held).
+# Tolerates envelope shapes and legacy Kraken asset keys (ZEUR, XETH, ...)
+# as well as the CLI's normalized ones (EUR, ETH).
 get_balance() {
-  local cur="${1^^}" res b
-  if ! res=$(kraken balance -o json 2>/dev/null); then
+  local cur="${1^^}" response balance
+  if ! response=$(kraken balance -o json 2>/dev/null); then
     die "Failed to fetch account balance"
   fi
-  b=$(printf '%s' "$res" | jq -r --arg c "$cur" '
+  balance=$(printf '%s' "$response" | jq -r --arg c "$cur" '
     (.venue.balance? // .result.balance? // .balance? // .) as $m
     | ($m[$c] // $m[("X" + $c)] // $m[("Z" + $c)]
        // $m[("XX" + $c)] // $m[("XZ" + $c)] // empty)
     | (if type == "number" then tostring else . end)' 2>/dev/null)
-  [[ -n "$b" ]] || b=0
-  to_bc "$b"
+  [[ -n "$balance" ]] || balance=0
+  to_bc "$balance"
 }
 
-# Set TAKER_FEE to the account's real taker rate (decimal) for PAIR from the
-# TradeVolume API. Falls back to a conservative default when the rate cannot
-# be read, since underestimating it risks an Insufficient funds rejection.
-get_taker_fee() {
-  local pair="$1" res pct
+# Set TAKER_FEE to the account's real taker rate (decimal) for PAIR. Falls back
+# to a conservative default because underestimating the fee risks an
+# Insufficient funds rejection.
+load_taker_fee() {
+  local pair="$1" response pct
   TAKER_FEE="$TAKER_FEE_FALLBACK"
-  if res=$(kraken volume --pair "$pair" -o json 2>/dev/null); then
-    pct=$(printf '%s' "$res" | jq -r '.fees | to_entries[0].value.fee // empty' 2>/dev/null)
+  if response=$(kraken volume --pair "$pair" -o json 2>/dev/null); then
+    pct=$(printf '%s' "$response" | jq -r '.fees | to_entries[0].value.fee // empty' 2>/dev/null)
     if [[ -n "$pct" ]]; then
-      TAKER_FEE=$(round_n "$(to_bc "$pct") / 100" 4)
+      TAKER_FEE=$(round_to "$(to_bc "$pct") / 100" 4)
       log_info "Taker fee for ${pair} at this account's tier: ${pct}%"
       return
     fi
@@ -224,67 +214,58 @@ get_taker_fee() {
   log_warn "Could not read the account's fee tier; assuming taker fee ${TAKER_FEE_FALLBACK}"
 }
 
-# Return a limit price at the given mid position (0 = bid, 100 = ask). Buys
-# start at 50 (the midpoint) and step toward the ask to chase fills.
-get_mid_price() {
-  local pair="$1" mid_position="$2" ob ask bid
-  if ! ob=$(kraken orderbook "$pair" --count 1 -o json 2>/dev/null); then
-    die "Failed to fetch order book for ${pair}"
-  fi
-  # Best ask/bid price, tolerant of envelope shapes: the current flat
-  # orderbook ({"asks":[{"price":..},..],"bids":[..]}) and legacy nested
-  # ones ({"PAIR":{"asks":[["price","vol",ts],..]}} or result-wrapped).
-  ask=$(printf '%s' "$ob" | jq -r '
-    [ .. | objects | select(has("asks")) | .asks[] ]
+# Print the best price on one side (asks/bids) of an order book, tolerating
+# both the current flat shape and legacy nested/result-wrapped ones.
+book_best_price() {
+  jq -r --arg side "$1" '
+    [ .. | objects | select(has($side)) | .[$side][] ]
     | map(if type == "object" then (.price? // .[0]?) else .[0] end)
-    | .[0] // empty')
-  bid=$(printf '%s' "$ob" | jq -r '
-    [ .. | objects | select(has("bids")) | .bids[] ]
-    | map(if type == "object" then (.price? // .[0]?) else .[0] end)
-    | .[0] // empty')
-  [[ -n "$ask" && -n "$bid" ]] || die "Order book for ${pair} had no ask/bid"
-  round_n "${bid} + (${ask} - ${bid}) * (${mid_position} / 100)" "$PRICE_DP"
+    | .[0] // empty'
 }
 
-# Advance the mid position one step more aggressively: buys move toward the
-# ask (+), sells toward the bid (-).
-next_mid_position() {
-  local pos="$1" sell="$2"
-  if [[ "$sell" == "1" ]]; then
-    echo $((pos - MID_POSITION_INCREMENT))
-  else
-    echo $((pos + MID_POSITION_INCREMENT))
+# Return a limit price at the given mid position (0 = bid, 100 = ask).
+get_mid_price() {
+  local pair="$1" mid_position="$2" orderbook ask bid
+  if ! orderbook=$(kraken orderbook "$pair" --count 1 -o json 2>/dev/null); then
+    die "Failed to fetch order book for ${pair}"
   fi
+  ask=$(printf '%s' "$orderbook" | book_best_price asks)
+  bid=$(printf '%s' "$orderbook" | book_best_price bids)
+  [[ -n "$ask" && -n "$bid" ]] || die "Order book for ${pair} had no ask/bid"
+  round_to "${bid} + (${ask} - ${bid}) * (${mid_position} / 100)" "$PRICE_DP"
+}
+
+# Buys step toward the ask (+), sells toward the bid (-).
+next_mid_position() {
+  printf '%s\n' $(( $1 + ($2 ? -MID_POSITION_INCREMENT : MID_POSITION_INCREMENT) ))
 }
 
 # Place a GTD limit order for VOLUME (already at the pair's volume precision).
-# Sets PLACE_TXID to the order id when one was submitted, and PLACE_ERR=1 when
-# the CLI call itself failed (network/API); returns non-zero when no order was
-# submitted. The caller decides which of those is fatal.
+# Sets PLACED_TXID when an order was submitted. Returns 2 when the CLI call
+# itself failed (network/API) and 1 when no order was submitted; the caller
+# decides which is fatal.
 place_order() {
   local pair="$1" price="$2" volume="$3" validate="$4" sell="$5"
-  local side res descr txid extra=()
-  PLACE_TXID=""
-  PLACE_ERR=""
-  if [[ "$sell" == "1" ]]; then side=sell; else side=buy; fi
+  local side response description txid extra=()
 
+  if (( sell )); then side=sell; else side=buy; fi
   extra=(--type limit --price "$price" --timeinforce GTD
          --expire-time "+${ORDER_EXPIRATION_SECONDS}")
-  [[ "$validate" == "1" ]] && extra+=(--validate)
+  (( validate )) && extra+=(--validate)
 
-  if ! res=$(kraken order "$side" "$pair" "$volume" "${extra[@]}" --yes -o json 2>/dev/null); then
-    PLACE_ERR=1
-    return 1
+  PLACED_TXID=""
+  if ! response=$(kraken order "$side" "$pair" "$volume" "${extra[@]}" --yes -o json 2>/dev/null); then
+    return 2
   fi
 
-  descr=$(printf '%s' "$res" | jq -r '.venue.descr.order // .descr.order // "No description available!"')
-  log_info "$descr"
+  description=$(printf '%s' "$response" | jq -r '.venue.descr.order // .descr.order // "No description available!"')
+  log_info "$description"
 
   # kraken-cli >=0.4 exposes the venue receipt as order_id / venue.txid;
   # older builds returned the raw AddOrder payload with a top-level txid.
-  txid=$(printf '%s' "$res" | jq -r '.order_id // .venue.txid[0] // .txid[0] // empty')
+  txid=$(printf '%s' "$response" | jq -r '.order_id // .venue.txid[0] // .txid[0] // empty')
   if [[ -z "$txid" ]]; then
-    if [[ "$validate" == "1" ]]; then
+    if (( validate )); then
       log_info "Validating inputs only. Order not submitted!"
     else
       log_warn "Order was NOT successfully added!"
@@ -293,134 +274,125 @@ place_order() {
   fi
 
   log_info "Placed order ${txid}"
-  PLACE_TXID="$txid"
+  PLACED_TXID="$txid"
 }
 
-# Poll ClosedOrders every SECONDS_BETWEEN_STATUS_CHECKS until txid appears, then
-# print its filled cost (which may be 0 if it expired unfilled).
+# Poll ClosedOrders until txid appears, then print its filled cost (which may
+# be 0 if it expired unfilled).
 await_fill() {
-  local txid="$1" res closed
+  local txid="$1" response closed
   while true; do
     sleep "$SECONDS_BETWEEN_STATUS_CHECKS"
-    if ! res=$(kraken closed-orders -o json 2>/dev/null); then
+    if ! response=$(kraken closed-orders -o json 2>/dev/null); then
       log_warn "Could not query closed orders; will retry"
       continue
     fi
-    closed=$(printf '%s' "$res" | jq -r --arg t "$txid" '.closed[$t].cost // empty' || true)
+    closed=$(printf '%s' "$response" | jq -r --arg t "$txid" '.closed[$t].cost // empty' || true)
     [[ -n "$closed" ]] && { printf '%s' "$closed"; return; }
   done
 }
 
 # Drive the place -> poll -> re-quote loop until the amount is filled or the
-# remaining value drops to/below MINIMUM_PURCHASE.
-#
-# With AMOUNT=all, the order size is re-derived from the live balance before
-# every placement (see the header for the exact sizing), and exhausting the
-# balance ends the walk gracefully instead of erroring out.
+# remaining value drops to/below MINIMUM_PURCHASE. With AMOUNT=all, the order
+# size is re-derived from the live balance before every placement.
 smart_market() {
   local amount="$1" pair="$2" currency="$3" currency_given="$4" sell="$5" validate="$6"
   local mode_all=0
   [[ "$amount" == "all" ]] && mode_all=1
 
-  local mid_position amount_to_buy mid txid purchased volume
-  local trade_currency start_bal filled_total=0 all_retried=0
+  local mid_position price place_rc filled_cost total_filled_cost=0 retry_used=0
+  local trade_currency start_balance final_balance remaining_eur order_volume
+  local balance remaining_value spendable order_cost
 
-  resolve_pair_precision "$pair"
-
+  load_pair_details "$pair"
   mid_position=$STARTING_MID_POSITION
 
-  if [[ "$mode_all" == 1 ]]; then
-    if [[ "$sell" == "1" ]]; then trade_currency="$PAIR_BASE"; else trade_currency="$PAIR_QUOTE"; fi
-    if [[ "$currency_given" == 1 && "${currency^^}" != "$trade_currency" ]]; then
+  if (( mode_all )); then
+    if (( sell )); then trade_currency="$PAIR_BASE"; else trade_currency="$PAIR_QUOTE"; fi
+    if (( currency_given )) && [[ "${currency^^}" != "$trade_currency" ]]; then
       die "AMOUNT=all trades the pair's ${trade_currency} balance; drop -c ${currency}"
     fi
-    [[ "$sell" == "1" ]] || get_taker_fee "$pair"
-    start_bal=$(get_balance "$trade_currency")
-    log_info "Trading the entire balance: ${start_bal} ${trade_currency}"
+    (( sell )) || load_taker_fee "$pair"
+    start_balance=$(get_balance "$trade_currency")
+    log_info "Trading the entire balance: ${start_balance} ${trade_currency}"
   else
-    amount_to_buy=$(convert_to_eur "$amount" "$currency")
+    remaining_eur=$(convert_to_eur "$amount" "$currency")
   fi
 
   while true; do
-    mid=$(get_mid_price "$pair" "$mid_position")
+    price=$(get_mid_price "$pair" "$mid_position")
 
-    if [[ "$mode_all" == 1 ]]; then
-      local bal remaining_value order_cost spendable
-      bal=$(get_balance "$trade_currency")
-      if [[ "$sell" == "1" ]]; then
-        volume=$(floor_n "$bal" "$VOL_DP")
-        remaining_value=$(round_n "${volume} * ${mid}" 2)
+    if (( mode_all )); then
+      balance=$(get_balance "$trade_currency")
+      if (( sell )); then
+        order_volume=$(floor_to "$balance" "$VOL_DP")
+        remaining_value=$(round_to "${order_volume} * ${price}" 2)
       else
-        spendable=$(round_n "${bal} / (1 + ${TAKER_FEE})" "$PRICE_DP")
-        volume=$(floor_n "${spendable} / ${mid}" "$VOL_DP")
-        remaining_value="$bal"
+        spendable=$(round_to "${balance} / (1 + ${TAKER_FEE})" "$PRICE_DP")
+        order_volume=$(floor_to "${spendable} / ${price}" "$VOL_DP")
+        remaining_value="$balance"
       fi
 
       if dec_le "$remaining_value" "$MINIMUM_PURCHASE"; then
-        log_info "Remaining $(show_eur "$remaining_value") EUR is at or below the ${MINIMUM_PURCHASE} dust floor; done"
+        log_info "Remaining $(format_eur "$remaining_value") EUR is at or below the ${MINIMUM_PURCHASE} dust floor; done"
         break
       fi
-      if [[ -n "$ORDERMIN" ]] && dec_lt "$volume" "$ORDERMIN"; then
-        log_info "Remaining $(show_eur "$remaining_value") EUR is below the pair's minimum order volume (${ORDERMIN}); done"
+      if [[ -n "$ORDERMIN" ]] && dec_lt "$order_volume" "$ORDERMIN"; then
+        log_info "Remaining $(format_eur "$remaining_value") EUR is below the pair's minimum order volume (${ORDERMIN}); done"
         break
       fi
-      if [[ "$sell" != "1" && -n "$COSTMIN" ]]; then
-        order_cost=$(round_n "${volume} * ${mid}" 2)
+      if (( ! sell )) && [[ -n "$COSTMIN" ]]; then
+        order_cost=$(round_to "${order_volume} * ${price}" 2)
         if dec_lt "$order_cost" "$COSTMIN"; then
-          log_info "Remaining $(show_eur "$remaining_value") EUR is below the pair's minimum order cost (${COSTMIN}); done"
+          log_info "Remaining $(format_eur "$remaining_value") EUR is below the pair's minimum order cost (${COSTMIN}); done"
           break
         fi
       fi
     else
-      volume=$(round_n "${amount_to_buy} / ${mid}" "$VOL_DP")
+      order_volume=$(round_to "${remaining_eur} / ${price}" "$VOL_DP")
     fi
 
-    if ! place_order "$pair" "$mid" "$volume" "$validate" "$sell"; then
-      if [[ -n "$PLACE_ERR" && "$mode_all" != 1 ]]; then
+    place_rc=0
+    place_order "$pair" "$price" "$order_volume" "$validate" "$sell" || place_rc=$?
+    if (( place_rc )); then
+      if (( place_rc == 2 && ! mode_all )); then
         die "Failed to place order"
       fi
-      if [[ -z "$PLACE_ERR" && "$validate" == "1" ]]; then
-        return 0
-      fi
-      if [[ -z "$PLACE_ERR" && "$mode_all" != 1 ]]; then
+      if (( place_rc == 1 && (validate || ! mode_all) )); then
         return 0
       fi
       # all-mode: the order was refused — the price may have moved or funds
       # may be reserved. Re-resolve from the live balance and try once more.
-      if [[ "$all_retried" == 1 ]]; then
+      if (( retry_used )); then
         log_warn "Order rejected again; stopping and leaving the remaining balance untouched"
         break
       fi
-      all_retried=1
+      retry_used=1
       log_warn "Order rejected; re-resolving from the live balance and retrying once"
       continue
     fi
-    all_retried=0
+    retry_used=0
 
-    txid="$PLACE_TXID"
-    [[ -n "$txid" ]] || return 0
+    filled_cost=$(await_fill "$PLACED_TXID")
 
-    purchased=$(await_fill "$txid")
-
-    if dec_gt "$purchased" 0; then
-      log_info "Purchased ${purchased} of ${pair}"
+    if dec_gt "$filled_cost" 0; then
+      log_info "Purchased ${filled_cost} of ${pair}"
     else
       log_info "Trade was closed without purchase"
     fi
-    filled_total=$(round_n "${filled_total} + ${purchased}" 2)
+    total_filled_cost=$(round_to "${total_filled_cost} + ${filled_cost}" 2)
 
-    if [[ "$mode_all" != 1 ]]; then
-      amount_to_buy=$(round_n "${amount_to_buy} - ${purchased}" "$VOL_DP")
-      dec_le "$amount_to_buy" "$MINIMUM_PURCHASE" && return 0
+    if (( ! mode_all )); then
+      remaining_eur=$(round_to "${remaining_eur} - ${filled_cost}" "$VOL_DP")
+      dec_le "$remaining_eur" "$MINIMUM_PURCHASE" && return 0
     fi
 
     mid_position=$(next_mid_position "$mid_position" "$sell")
   done
 
-  if [[ "$mode_all" == 1 ]]; then
-    local final_bal
-    final_bal=$(get_balance "$trade_currency")
-    log_info "Filled $(show_eur "$filled_total") EUR of the ${start_bal} ${trade_currency} balance; ${final_bal} ${trade_currency} remaining"
+  if (( mode_all )); then
+    final_balance=$(get_balance "$trade_currency")
+    log_info "Filled $(format_eur "$total_filled_cost") EUR of the ${start_balance} ${trade_currency} balance; ${final_balance} ${trade_currency} remaining"
   fi
 }
 
