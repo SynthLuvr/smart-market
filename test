@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# Run the sm.sh scenario suite against the stub kraken CLI.
+set -euo pipefail
+exec bash "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/tests/run-tests.sh"

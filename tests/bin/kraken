@@ -1,0 +1,131 @@
+#!/usr/bin/env bash
+# Stub kraken CLI for sm.sh testing. Emulates the venue rules the script
+# depends on: ordermin/costmin, buy cost+fee <= EUR balance, sell volume
+# <= ETH balance, quote-currency fees, and scripted fill plans.
+# State lives in $SMTEST_DIR.
+set -euo pipefail
+D="${SMTEST_DIR:?SMTEST_DIR must be set}"
+cmd="${1:-}"; shift || true
+
+bcq() { bc <<< "scale = 12; $1"; }
+
+ensure() { c="${2:-}"; [[ -f "$D/$1" ]] || printf '%s' "$c" > "$D/$1"; }
+
+case "$cmd" in
+  pairs)      cat "$D/pairs.json"; exit 0 ;;
+  volume)     cat "$D/volume.json"; exit 0 ;;
+  balance)    cat "$D/balance.json"; exit 0 ;;
+  orderbook)  cat "$D/book.json"; exit 0 ;;
+
+  order)
+    side="$1"; pair="$2"; vol="$3"; shift 3
+    price=""; validate=0
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        --price) price="$2"; shift 2 ;;
+        --validate) validate=1; shift ;;
+        *) shift ;;
+      esac
+    done
+    # the venue's own fee (percent from TradeVolume), always present here
+    fee=$(jq -r '.fees | to_entries[0].value.fee // empty' "$D/volume.json")
+    [[ -n "$fee" ]] || fee=0.8000
+    fee=$(bcq "$fee / 100")
+    ordermin=$(jq -r '.ordermin' "$D/pairs.json")
+    costmin=$(jq -r '.costmin' "$D/pairs.json")
+    eur=$(jq -r '.EUR // 0' "$D/balance.json")
+    eth=$(jq -r '.ETH // 0' "$D/balance.json")
+    cost=$(bcq "$vol * $price")
+
+    # consume the next fill plan; repeat the last line once exhausted
+    touch "$D/plan.txt"
+    plan=$(head -n 1 "$D/plan.txt")
+    [[ -z "$plan" ]] && plan="full"
+    if (( $(wc -l < "$D/plan.txt") > 1 )); then
+      tail -n +2 "$D/plan.txt" > "$D/plan.txt.tmp" && mv "$D/plan.txt.tmp" "$D/plan.txt"
+    fi
+
+    reject() {
+      printf '{"error":"api","message":"%s"}\n' "$1"
+      printf '%s %s vol=%s price=%s : %s\n' "$(date +%s)" "$side" "$vol" "$price" "$1" >> "$D/rejects.log"
+      exit 1
+    }
+    [[ "$plan" == "reject" ]] && reject "EOrder:Insufficient funds"
+    (( $(bcq "$vol <= 0") )) && reject "EGeneral:Invalid arguments:volume minimum not met"
+    (( $(bcq "$vol < $ordermin") )) && reject "EGeneral:Invalid arguments:volume minimum not met"
+    if [[ "$side" == "buy" ]]; then
+      need=$(bcq "$cost * (1 + $fee)")
+      (( $(bcq "$need > $eur") )) && reject "EOrder:Insufficient funds"
+      (( $(bcq "$cost < $costmin") )) && reject "EGeneral:Invalid arguments:cost minimum not met"
+    else
+      (( $(bcq "$vol > $eth") )) && reject "EOrder:Insufficient funds"
+    fi
+
+    if [[ "$validate" == "1" ]]; then
+      printf '{"mode":"stub","pair":"%s","price":"%s","side":"%s","status":"validated","type":"limit","venue":{"descr":{"order":"%s %s ETHEUR @ limit %s"}},"volume":"%s"}\n' \
+        "$pair" "$price" "$side" "$side" "$vol" "$price" "$vol"
+      exit 0
+    fi
+
+    ensure open.json '[]'
+    n=$(jq 'length' "$D/open.json")
+    id=$(printf 'OSTUB-%03d' "$((n + 1))")
+    descr="$side $vol ETHEUR @ limit $price"
+    jq --arg id "$id" --arg side "$side" --arg price "$price" \
+       --arg vol "$vol" --arg plan "$plan" \
+       '. + [{id:$id, side:$side, price:$price, volume:$vol, plan:$plan, polls:0}]' \
+       "$D/open.json" > "$D/open.json.tmp" && mv "$D/open.json.tmp" "$D/open.json"
+    receipt=$(printf '{"mode":"stub","order_id":"%s","pair":"%s","price":"%s","side":"%s","status":"placed","type":"limit","venue":{"descr":{"order":"%s"}},"volume":"%s"}' \
+      "$id" "$pair" "$price" "$side" "$descr" "$vol")
+    printf '%s\n' "$receipt" >> "$D/receipts.jsonl"
+    printf '%s\n' "$receipt"
+    exit 0 ;;
+
+  closed-orders)
+    ensure open.json '[]'
+    ensure closed.jsonl
+    len=$(jq 'length' "$D/open.json")
+    if (( len > 0 )); then
+      # every open order settles on the first status poll (instant fills)
+      matured=$(jq '.' "$D/open.json")
+      printf '[]' > "$D/open.json"
+      fee=$(jq -r '.fees | to_entries[0].value.fee // empty' "$D/volume.json")
+      [[ -n "$fee" ]] || fee=0.8000
+      fee=$(bcq "$fee / 100")
+      eur=$(jq -r '.EUR // 0' "$D/balance.json")
+      eth=$(jq -r '.ETH // 0' "$D/balance.json")
+      while IFS= read -r o; do
+        [[ -z "$o" ]] && continue
+        id=$(jq -r '.id' <<< "$o"); side=$(jq -r '.side' <<< "$o")
+        price=$(jq -r '.price' <<< "$o"); vol=$(jq -r '.volume' <<< "$o")
+        plan=$(jq -r '.plan' <<< "$o")
+        filled="$vol"; cost=$(bcq "$vol * $price")
+        case "$plan" in
+          full) ;;
+          none) filled="0"; cost="0" ;;
+          partial:*)
+            frac="${plan#partial:}"
+            filled=$(bcq "$vol * $frac")
+            cost=$(bcq "$filled * $price") ;;
+        esac
+        feeamt=$(bcq "$cost * $fee")
+        if [[ "$side" == "buy" ]]; then
+          eur=$(bcq "$eur - $cost - $feeamt")
+          eth=$(bcq "$eth + $filled")
+        else
+          eth=$(bcq "$eth - $filled")
+          eur=$(bcq "$eur + $cost - $feeamt")
+        fi
+        printf '"%s":{"cost":%s,"vol":%s}\n' "$id" "$cost" "$vol" >> "$D/closed.jsonl"
+      done <<< "$(jq -c '.[]' <<< "$matured")"
+      jq --argjson eur "$eur" --argjson eth "$eth" '.EUR = $eur | .ETH = $eth' \
+        "$D/balance.json" > "$D/balance.json.tmp" && mv "$D/balance.json.tmp" "$D/balance.json"
+    fi
+    body=$(paste -sd, "$D/closed.jsonl")
+    printf '{"closed":{%s}}\n' "$body"
+    exit 0 ;;
+
+  *)
+    printf '{"error":"api","message":"stub: unknown command %s"}\n' "$cmd" >&2
+    exit 1 ;;
+esac
