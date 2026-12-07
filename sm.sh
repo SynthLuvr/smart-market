@@ -37,8 +37,6 @@
 # Requires: kraken, jq, bc, curl.
 #
 # Copyright 2026 SynthLuvr
-# Derived from a companion script that lived in the clikraken project
-# (https://github.com/zertrin/clikraken), Apache License 2.0.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -424,7 +422,7 @@ Arguments:
                          balance minus the account's real taker fee.
 
 Options:
-  -p, --pair PAIR        Currency pair (default: \$CLIKRAKEN_DEFAULT_PAIR or XETHZEUR)
+  -p, --pair PAIR        Currency pair (default: \$SM_DEFAULT_PAIR or XETHZEUR)
   -c, --currency CURRENCY
                          Currency of AMOUNT (default: EUR; ignored with "all")
   -s, --sell             Sell instead of buy
@@ -438,7 +436,7 @@ main() {
     command -v "$dep" >/dev/null 2>&1 || die "missing required dependency: $dep"
   done
 
-  local amount="" pair="${CLIKRAKEN_DEFAULT_PAIR:-XETHZEUR}" currency="EUR"
+  local amount="" pair="${SM_DEFAULT_PAIR:-XETHZEUR}" currency="EUR"
   local sell=0 validate=0 currency_given=0
 
   while [[ $# -gt 0 ]]; do

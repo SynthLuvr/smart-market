@@ -37,14 +37,13 @@ it fills:
 ## Requirements
 
 - bash 4+
-- The `kraken` CLI (≥ 0.4) from the
-  [clikraken](https://github.com/zertrin/clikraken) project — `pip install
-  clikraken` — with your API key configured
+- The official [`kraken` CLI](https://github.com/krakenfx/kraken-cli) (≥ 0.4),
+  signed in to your Kraken account (`kraken auth login`)
 - [`jq`](https://jqlang.github.io/jq/)
 - [`bc`](https://www.gnu.org/software/bc/)
 - `curl`
 
-`PAIR` defaults to `$CLIKRAKEN_DEFAULT_PAIR` or `XETHZEUR`.
+`PAIR` defaults to `$SM_DEFAULT_PAIR` or `XETHZEUR`.
 
 ## Installation
 
@@ -80,7 +79,7 @@ sm.sh all -v                # dry run: resolve + validate, submit nothing
 | Option | Meaning |
 |---|---|
 | `AMOUNT` | Amount to trade, in `-c CURRENCY` (default EUR), or the literal `all` |
-| `-p, --pair PAIR` | Currency pair (default: `$CLIKRAKEN_DEFAULT_PAIR` or `XETHZEUR`) |
+| `-p, --pair PAIR` | Currency pair (default: `$SM_DEFAULT_PAIR` or `XETHZEUR`) |
 | `-c, --currency CURRENCY` | Currency of `AMOUNT` (default EUR; not valid with `all`) |
 | `-s, --sell` | Sell instead of buy |
 | `-v, --validate` | Validate inputs only; submit nothing |
@@ -174,12 +173,6 @@ tests/run-tests.sh  the scenario suite
 tests/bin/kraken    stub Kraken CLI used by the suite
 ```
 
-## Provenance
-
-`sm.sh` originates from a companion script that lived in the
-[clikraken](https://github.com/zertrin/clikraken) repository and has since
-been extracted into this standalone project and developed independently.
-
 ## Contributing
 
 Issues and pull requests are welcome. Please make sure `./test` and
@@ -188,6 +181,4 @@ before submitting.
 
 ## License
 
-Licensed under the [Apache License, Version 2.0](LICENSE). This project
-includes code derived from clikraken (Apache License 2.0, © 2016 Marc
-Gallet); see [NOTICE](NOTICE) for attribution details.
+Licensed under the [Apache License, Version 2.0](LICENSE).
